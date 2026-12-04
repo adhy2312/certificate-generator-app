@@ -3,22 +3,23 @@ import Login from './components/Login';
 import SingleGeneration from './components/SingleGeneration';
 import BulkGeneration from './components/BulkGeneration';
 import StudentPortal from './components/StudentPortal';
+import { getAdminToken, setAdminToken, clearAdminToken } from './api';
 
 function App() {
   // Persist auth across page refreshes using sessionStorage (cleared when browser tab closes)
   const [isAuthenticated, setIsAuthenticated] = useState(
-    () => sessionStorage.getItem('iste_auth') === 'true'
+    () => sessionStorage.getItem('iste_auth') === 'true' && Boolean(getAdminToken())
   );
   const [publicView, setPublicView] = useState('student'); // 'student' | 'admin'
   const [adminTab, setAdminTab] = useState('bulk'); // 'single' | 'bulk' | 'student'
 
-  const handleLogin = () => {
-    sessionStorage.setItem('iste_auth', 'true');
+  const handleLogin = (token) => {
+    setAdminToken(token);
     setIsAuthenticated(true);
   };
 
   const handleLogout = () => {
-    sessionStorage.removeItem('iste_auth');
+    clearAdminToken();
     setIsAuthenticated(false);
     setPublicView('student');
   };

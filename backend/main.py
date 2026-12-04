@@ -2,6 +2,9 @@ import logging
 import uuid
 import os
 import re
+import hmac
+import hashlib
+import base64
 import zipfile
 import tempfile
 import time
@@ -18,8 +21,8 @@ from typing import List, Optional
 
 import config
 from engines.parser import process_source
-from engines.certificate import generate_pdf_from_svg
-from engines.mailer import send_certificate_email
+from engines.certificate import generate_pdf_from_svg, generate_pdf_bytes
+from engines.mailer import send_certificate_email, get_mail_capacity_status
 from engines.worker import process_batch
 from engines.cleanup import run_cleanup
 from database import engine, Base, get_db
@@ -48,6 +51,12 @@ def get_client_ip(request: Request) -> str:
 
 def check_rate_limit(ip: str):
     now = time.time()
+    # Periodically evict stale entries to prevent unbounded memory growth
+    if len(_login_attempts) > 1000:
+        stale = [k for k, (_, ts) in _login_attempts.items() if now - ts > LOGIN_WINDOW_SECONDS]
+        for k in stale:
+            _login_attempts.pop(k, None)
+
     entry = _login_attempts.get(ip, (0, now))
     count, window_start = entry
     if now - window_start > LOGIN_WINDOW_SECONDS:
@@ -66,6 +75,74 @@ def reset_rate_limit(ip: str):
     """Reset rate limit counter on successful action."""
     if ip in _login_attempts:
         _login_attempts.pop(ip, None)
+
+
+# ---------------------------------------------------------------------------
+# Admin Authentication & Signed Session Tokens
+# ---------------------------------------------------------------------------
+TOKEN_TTL_SECONDS = 86400  # 24 hours
+
+
+def _verify_admin_password(candidate: str) -> bool:
+    """Constant-time password check; fails closed if GATEKEEPER_PASSWORD is unset."""
+    configured = config.GATEKEEPER_PASSWORD
+    if not configured:
+        return False
+    return hmac.compare_digest(candidate.encode("utf-8"), configured.encode("utf-8"))
+
+
+def _issue_admin_token() -> str:
+    exp = int(time.time()) + TOKEN_TTL_SECONDS
+    payload = f"admin:{exp}".encode("utf-8")
+    sig = hmac.new(config.GATEKEEPER_PASSWORD.encode("utf-8"), payload, hashlib.sha256).hexdigest()
+    raw = f"{exp}.{sig}".encode("utf-8")
+    return base64.urlsafe_b64encode(raw).decode("ascii")
+
+
+def _verify_admin_token(token: str) -> bool:
+    if not token or not config.GATEKEEPER_PASSWORD:
+        return False
+    try:
+        decoded = base64.urlsafe_b64decode(token.encode("ascii")).decode("utf-8")
+        exp_str, sig = decoded.split(".", 1)
+        exp = int(exp_str)
+        if exp < int(time.time()):
+            return False
+        expected_sig = hmac.new(
+            config.GATEKEEPER_PASSWORD.encode("utf-8"),
+            f"admin:{exp}".encode("utf-8"),
+            hashlib.sha256
+        ).hexdigest()
+        return hmac.compare_digest(sig, expected_sig)
+    except Exception:
+        return False
+
+
+def require_admin(request: Request):
+    """Dependency enforcing valid admin session token on protected endpoints."""
+    if not config.GATEKEEPER_PASSWORD:
+        raise HTTPException(status_code=503, detail="Admin authentication is not configured on server.")
+    auth_header = request.headers.get("authorization", "")
+    token = ""
+    if auth_header.lower().startswith("bearer "):
+        token = auth_header[7:].strip()
+    if not token:
+        token = request.headers.get("x-admin-token", "").strip()
+    if not token:
+        token = request.query_params.get("token", "").strip()
+    if not _verify_admin_token(token):
+        raise HTTPException(status_code=401, detail="Unauthorized: Valid admin session required.")
+
+
+def _mask_email(email: str) -> str:
+    if not email or "@" not in email:
+        return "***"
+    local, domain = email.split("@", 1)
+    if len(local) <= 2:
+        masked_local = local[0] + "*" * max(1, len(local) - 1)
+    else:
+        masked_local = local[:2] + "*" * min(5, len(local) - 2)
+    return f"{masked_local}@{domain}"
 
 
 # ---------------------------------------------------------------------------
@@ -135,12 +212,14 @@ async def lifespan(app: FastAPI):
     try:
         from database import SessionLocal
         with SessionLocal() as db_session:
-            orphaned = db_session.query(CertificateLog).filter(CertificateLog.status == "PENDING").all()
-            if orphaned:
-                logger.warning(f"Found {len(orphaned)} orphaned PENDING certificates from server restart. Marking as FAILED with recovery alert.")
-                for r in orphaned:
-                    r.status = "FAILED"
-                    r.error_message = "Server restarted while batch was processing. Click 'Retry Failed' to resume."
+            orphaned_count = db_session.query(CertificateLog).filter(
+                CertificateLog.status == "PENDING"
+            ).update({
+                CertificateLog.status: "FAILED",
+                CertificateLog.error_message: "Server restarted while batch was processing. Click 'Retry Failed' to resume.",
+            }, synchronize_session=False)
+            if orphaned_count:
+                logger.warning(f"Found {orphaned_count} orphaned PENDING certificates from server restart. Marked as FAILED.")
                 db_session.commit()
     except Exception as recovery_err:
         logger.error(f"Error recovering orphaned records on startup: {recovery_err}")
@@ -282,8 +361,8 @@ class BulkProcessRequest(BaseModel):
 
     @validator("records")
     def limit_records(cls, v):
-        if len(v) > 5000:
-            raise ValueError("Bulk jobs are limited to 5000 records per batch")
+        if len(v) > config.MAX_BATCH_RECORDS:
+            raise ValueError(f"Bulk jobs are limited to {config.MAX_BATCH_RECORDS} records per batch")
         return v
 
     @validator("event", "cert_type")
@@ -317,7 +396,9 @@ async def trigger_cleanup(
     """
     client_ip = get_client_ip(request)
     check_rate_limit(client_ip)
-    if req.password != config.GATEKEEPER_PASSWORD:
+    if not config.GATEKEEPER_PASSWORD:
+        raise HTTPException(status_code=503, detail="Admin password is not configured on server.")
+    if not _verify_admin_password(req.password):
         raise HTTPException(status_code=401, detail="Invalid password")
 
     reset_rate_limit(client_ip)
@@ -326,17 +407,25 @@ async def trigger_cleanup(
     return result
 
 
+@app.get("/api/admin/mail-status", dependencies=[Depends(require_admin)])
+async def mail_status():
+    """Returns configured mail providers, today's sent counts, and 10k/day capacity status."""
+    return get_mail_capacity_status()
+
+
 @app.post("/api/verify-password")
 async def verify_password(req: PasswordRequest, request: Request):
     client_ip = get_client_ip(request)
     check_rate_limit(client_ip)
-    if req.password == config.GATEKEEPER_PASSWORD:
+    if not config.GATEKEEPER_PASSWORD:
+        raise HTTPException(status_code=503, detail="Admin password is not configured on server.")
+    if _verify_admin_password(req.password):
         reset_rate_limit(client_ip)
-        return {"success": True, "token": "authenticated"}
+        return {"success": True, "token": _issue_admin_token()}
     raise HTTPException(status_code=401, detail="Invalid password")
 
 
-@app.post("/api/parse-preview")
+@app.post("/api/parse-preview", dependencies=[Depends(require_admin)])
 async def parse_preview(request: Request):
     """
     Accepts either:
@@ -345,7 +434,7 @@ async def parse_preview(request: Request):
     Reads the body manually to avoid FastAPI's UploadFile multipart
     parsing bug that crashes before the CORS middleware runs.
     """
-    MAX_UPLOAD_BYTES = 5 * 1024 * 1024  # 5 MB
+    MAX_UPLOAD_BYTES = 15 * 1024 * 1024  # 15 MB (supports 10,000+ row files)
     try:
         content_type = request.headers.get("content-type", "")
 
@@ -379,34 +468,35 @@ async def parse_preview(request: Request):
         raise HTTPException(status_code=400, detail=str(e))
 
 
-@app.post("/api/jobs/single")
+@app.post("/api/jobs/single", dependencies=[Depends(require_admin)])
 async def process_single(req: SingleProcessRequest, db: Session = Depends(get_db)):
     logger.info(f"Processing single generation for {req.name}")
     clean_name = req.name.strip().title()
+    clean_email = req.email.strip().lower()
     clean_cert_type = "Certificate of Participation" if req.cert_type == "CERT_Template" else req.cert_type
     cert_log = CertificateLog(
-        name=clean_name, email=req.email, event=req.event, tier=req.tier,
+        name=clean_name, email=clean_email, event=req.event, tier=req.tier,
         date=req.date, cert_type=clean_cert_type
     )
     db.add(cert_log)
     db.commit()
     db.refresh(cert_log)
 
-    try:
-        pdf_path = generate_pdf_from_svg(clean_name, req.event, req.tier, req.date, cert_log.cert_id, cert_log.cert_type)
-    except Exception as gen_err:
-        cert_log.status = "FAILED"
-        cert_log.error_message = f"Generation failed: {gen_err}"[:250]
-        db.commit()
-        raise HTTPException(status_code=500, detail=f"PDF generation failed: {gen_err}")
-
-    if not pdf_path or not os.path.exists(pdf_path):
-        cert_log.status = "FAILED"
-        cert_log.error_message = "PDF file missing after generation."
-        db.commit()
-        raise HTTPException(status_code=500, detail="PDF generation failed: output file missing.")
-
     if not req.send_email:
+        try:
+            pdf_path = generate_pdf_from_svg(clean_name, req.event, req.tier, req.date, cert_log.cert_id, cert_log.cert_type)
+        except Exception as gen_err:
+            cert_log.status = "FAILED"
+            cert_log.error_message = f"Generation failed: {gen_err}"[:250]
+            db.commit()
+            raise HTTPException(status_code=500, detail=f"PDF generation failed: {gen_err}")
+
+        if not pdf_path or not os.path.exists(pdf_path):
+            cert_log.status = "FAILED"
+            cert_log.error_message = "PDF file missing after generation."
+            db.commit()
+            raise HTTPException(status_code=500, detail="PDF generation failed: output file missing.")
+
         cert_log.status = "GENERATED"
         cert_log.error_message = None
         db.commit()
@@ -416,18 +506,26 @@ async def process_single(req: SingleProcessRequest, db: Session = Depends(get_db
             filename=f"{re.sub(r'[^a-zA-Z0-9_-]', '_', clean_name)}_Certificate.pdf"
         )
 
+    try:
+        pdf_bytes, _ = generate_pdf_bytes(clean_name, req.event, req.tier, req.date, cert_log.cert_id, cert_log.cert_type)
+    except Exception as gen_err:
+        cert_log.status = "FAILED"
+        cert_log.error_message = f"Generation failed: {gen_err}"[:250]
+        db.commit()
+        raise HTTPException(status_code=500, detail=f"PDF generation failed: {gen_err}")
+
     success, error_msg = send_certificate_email(
-        to_email=req.email,
-        name=req.name,
-        pdf_path=pdf_path,
+        to_email=clean_email,
+        name=clean_name,
         event=req.event,
         tier=req.tier,
         cert_id=cert_log.cert_id,
-        cert_type=req.cert_type
+        cert_type=clean_cert_type,
+        pdf_bytes=pdf_bytes
     )
     if not success:
         cert_log.status = "FAILED"
-        cert_log.error_message = str(error_msg)
+        cert_log.error_message = str(error_msg)[:250]
         db.commit()
         raise HTTPException(
             status_code=500,
@@ -440,7 +538,7 @@ async def process_single(req: SingleProcessRequest, db: Session = Depends(get_db
     return {"success": True, "message": "Certificate generated and sent", "cert_id": cert_log.cert_id}
 
 
-@app.post("/api/jobs/bulk")
+@app.post("/api/jobs/bulk", dependencies=[Depends(require_admin)])
 async def process_bulk(
     req: BulkProcessRequest,
     background_tasks: BackgroundTasks,
@@ -449,15 +547,17 @@ async def process_bulk(
     batch_id = str(uuid.uuid4())
 
     logs = []
+    skipped = 0
     for record in req.records:
-        name = str(record.get("Name", ""))[:MAX_STR].strip()
-        email = str(record.get("Email", ""))[:254].strip()
+        name = str(record.get("Name", ""))[:MAX_STR].strip().title()
+        email = str(record.get("Email", ""))[:254].strip().lower()
         tier = str(record.get("Tier", ""))[:MAX_STR].strip()
         raw_type = str(record.get("Type", req.cert_type))[:MAX_STR].strip()
         rec_type = "Certificate of Participation" if raw_type in ["CERT_Template", ""] else raw_type
 
-        if not name or not email:
-            continue  # Skip malformed records silently
+        if not name or not email or "@" not in email:
+            skipped += 1
+            continue
 
         cert_log = CertificateLog(
             batch_id=batch_id,
@@ -478,10 +578,10 @@ async def process_bulk(
     db.commit()
     background_tasks.add_task(process_batch, batch_id, req.send_email)
 
-    return {"success": True, "batch_id": batch_id, "total": len(logs)}
+    return {"success": True, "batch_id": batch_id, "total": len(logs), "skipped": skipped}
 
 
-@app.get("/api/jobs/{batch_id}")
+@app.get("/api/jobs/{batch_id}", dependencies=[Depends(require_admin)])
 async def get_job_status(batch_id: str, db: Session = Depends(get_db)):
     # Validate batch_id is a valid UUID format to prevent arbitrary DB probing
     try:
@@ -511,7 +611,7 @@ async def get_job_status(batch_id: str, db: Session = Depends(get_db)):
     total = sum(status_map.values())
     completed = (pending == 0) and (total > 0)
 
-    # Fetch all failed student details for instant heads-up
+    # Fetch failed student details (capped at 100 for responsive polling; full list via /failed/csv)
     failed_students = []
     recent_errors = []
     if failed > 0:
@@ -524,8 +624,8 @@ async def get_job_status(batch_id: str, db: Session = Depends(get_db)):
         ).filter(
             CertificateLog.batch_id == batch_id,
             CertificateLog.status == "FAILED"
-        ).all()
-        
+        ).limit(100).all()
+
         failed_students = [
             {
                 "cert_id": r[0],
@@ -537,9 +637,9 @@ async def get_job_status(batch_id: str, db: Session = Depends(get_db)):
             }
             for r in failed_rows
         ]
-        
-        # Unique list of error messages for quick summary
-        recent_errors = list({r[3] for r in failed_rows if r[3]})[:5]
+
+        # Unique list of error messages for quick summary (r[4] is error_message)
+        recent_errors = list({r[4] for r in failed_rows if r[4]})[:5]
 
     return {
         "batch_id": batch_id,
@@ -551,11 +651,12 @@ async def get_job_status(batch_id: str, db: Session = Depends(get_db)):
         "pending": pending,
         "completed": completed,
         "recent_errors": recent_errors,
-        "failed_students": failed_students
+        "failed_students": failed_students,
+        "failed_students_truncated": failed > 100,
     }
 
 
-@app.get("/api/jobs/{batch_id}/failed/csv")
+@app.get("/api/jobs/{batch_id}/failed/csv", dependencies=[Depends(require_admin)])
 async def export_failed_students_csv(batch_id: str, db: Session = Depends(get_db)):
     """Exports a CSV list of all students whose certificates failed to generate or deliver."""
     try:
@@ -599,7 +700,9 @@ async def export_failed_students_csv(batch_id: str, db: Session = Depends(get_db
 async def cancel_job(batch_id: str, req: PasswordRequest, request: Request, db: Session = Depends(get_db)):
     client_ip = get_client_ip(request)
     check_rate_limit(client_ip)
-    if req.password != config.GATEKEEPER_PASSWORD:
+    if not config.GATEKEEPER_PASSWORD:
+        raise HTTPException(status_code=503, detail="Admin password is not configured on server.")
+    if not _verify_admin_password(req.password):
         raise HTTPException(status_code=401, detail="Invalid password")
 
     reset_rate_limit(client_ip)
@@ -619,7 +722,7 @@ async def cancel_job(batch_id: str, req: PasswordRequest, request: Request, db: 
     return {"success": True, "message": "Batch processing cancelled."}
 
 
-@app.post("/api/jobs/{batch_id}/retry")
+@app.post("/api/jobs/{batch_id}/retry", dependencies=[Depends(require_admin)])
 async def retry_failed_certificates(batch_id: str, background_tasks: BackgroundTasks, db: Session = Depends(get_db)):
     """Retries all FAILED certificates in a batch without re-emailing successful ones."""
     try:
@@ -670,7 +773,7 @@ async def search_certificates(query: str, db: Session = Depends(get_db)):
         {
             "cert_id": r.cert_id,
             "name": r.name,
-            "email": r.email,
+            "email": _mask_email(r.email),
             "event": r.event,
             "tier": r.tier,
             "date": r.date,
@@ -715,7 +818,7 @@ async def download_single_certificate(cert_id: str, db: Session = Depends(get_db
     )
 
 
-@app.get("/api/jobs/{batch_id}/download")
+@app.get("/api/jobs/{batch_id}/download", dependencies=[Depends(require_admin)])
 async def download_batch_zip(batch_id: str, background_tasks: BackgroundTasks, db: Session = Depends(get_db)):
     try:
         uuid.UUID(batch_id)

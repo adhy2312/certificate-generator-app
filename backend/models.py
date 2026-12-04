@@ -20,5 +20,5 @@ class CertificateLog(Base):
     date = Column(String)
     status = Column(String, default="PENDING", index=True)  # PENDING, SENT, GENERATED, FAILED, CANCELLED
     error_message = Column(String, nullable=True)
-    created_at = Column(DateTime, default=datetime.datetime.utcnow)
+    created_at = Column(DateTime, default=datetime.datetime.utcnow, index=True)
     updated_at = Column(DateTime, default=datetime.datetime.utcnow, onupdate=datetime.datetime.utcnow)

@@ -164,12 +164,16 @@ def run_cleanup(db: Session, force: bool = False) -> dict:
 
     # --- Re-check size; if still over threshold, apply emergency prune ---
     db_size_bytes_after = _get_db_size_bytes(db)
+    if db_size_bytes_after is not None:
+        summary["db_size_mb"] = round(db_size_bytes_after / 1024 / 1024, 2)
     if db_size_bytes_after is not None and db_size_bytes_after >= threshold_bytes:
         logger.warning("[Cleanup] Still over threshold after normal prune — applying emergency prune.")
         summary["emergency_mode"] = True
         emergency_deleted = _prune_old_records(db, EMERGENCY_PRUNE_DAYS, KEEP_MINIMUM_RECORDS // 2)
         summary["records_deleted"] += emergency_deleted
-        summary["db_size_mb"] = round(db_size_bytes_after / 1024 / 1024, 2)
+        final_bytes = _get_db_size_bytes(db)
+        if final_bytes is not None:
+            summary["db_size_mb"] = round(final_bytes / 1024 / 1024, 2)
 
     summary["records_after"] = _get_record_count(db)
     summary["message"] = (

@@ -22,6 +22,33 @@ export function getApiBaseUrl() {
   return 'https://certificate-generator-app-v2.onrender.com';
 }
 
+export function getAdminToken() {
+  if (typeof window === 'undefined') return '';
+  return sessionStorage.getItem('iste_admin_token') || '';
+}
+
+export function setAdminToken(token) {
+  if (typeof window === 'undefined') return;
+  if (token) {
+    sessionStorage.setItem('iste_admin_token', token);
+    sessionStorage.setItem('iste_auth', 'true');
+  }
+}
+
+export function clearAdminToken() {
+  if (typeof window === 'undefined') return;
+  sessionStorage.removeItem('iste_admin_token');
+  sessionStorage.removeItem('iste_auth');
+}
+
+export function getAdminDownloadUrl(endpoint) {
+  const baseUrl = getApiBaseUrl();
+  const path = endpoint.startsWith('/') ? endpoint : `/${endpoint}`;
+  const token = getAdminToken();
+  const sep = path.includes('?') ? '&' : '?';
+  return token ? `${baseUrl}${path}${sep}token=${encodeURIComponent(token)}` : `${baseUrl}${path}`;
+}
+
 /**
  * Executes a fetch request and safely handles JSON, HTML error bodies,
  * HTTP status errors (401, 429, 502, etc.), and network interruptions.
@@ -30,9 +57,15 @@ export async function safeFetchJson(endpoint, options = {}) {
   const baseUrl = getApiBaseUrl();
   const fullUrl = endpoint.startsWith('http') ? endpoint : `${baseUrl}${endpoint.startsWith('/') ? '' : '/'}${endpoint}`;
 
+  const token = getAdminToken();
+  const mergedHeaders = { ...(options.headers || {}) };
+  if (token && !mergedHeaders['Authorization'] && !mergedHeaders['authorization']) {
+    mergedHeaders['Authorization'] = `Bearer ${token}`;
+  }
+
   let response;
   try {
-    response = await fetch(fullUrl, options);
+    response = await fetch(fullUrl, { ...options, headers: mergedHeaders });
   } catch (netErr) {
     const isLocal = typeof window !== 'undefined' && (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1');
     if (isLocal) {

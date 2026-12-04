@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useMemo } from 'react';
-import { safeFetchJson, getApiBaseUrl } from '../api';
+import { safeFetchJson, getApiBaseUrl, getAdminDownloadUrl } from '../api';
 
 export default function BulkGeneration() {
   const [inputMethod, setInputMethod] = useState('link');
@@ -22,6 +22,13 @@ export default function BulkGeneration() {
   const [jobStatus, setJobStatus] = useState(null);
   const [showFailedList, setShowFailedList] = useState(true);
   const [copiedNotice, setCopiedNotice] = useState(false);
+  const [mailCapacity, setMailCapacity] = useState(null);
+
+  useEffect(() => {
+    safeFetchJson('/api/admin/mail-status')
+      .then((data) => setMailCapacity(data))
+      .catch(() => {});
+  }, []);
 
   const handleCopyFailedEmails = () => {
     if (!jobStatus?.failed_students || jobStatus.failed_students.length === 0) return;
@@ -101,7 +108,8 @@ export default function BulkGeneration() {
       });
       if (data && data.batch_id) {
         setBatchId(data.batch_id);
-        setStatus({ type: 'success', message: `Batch queued: Processing ${data.total} certificates in background.` });
+        const skippedNote = data.skipped > 0 ? ` (${data.skipped} malformed row(s) skipped)` : '';
+        setStatus({ type: 'success', message: `Batch queued: Processing ${data.total} certificates in background${skippedNote}.` });
       } else {
         setStatus({ type: 'error', message: data?.detail || 'Dispatch failed' });
       }
@@ -209,7 +217,16 @@ export default function BulkGeneration() {
     <div className="max-w-4xl mx-auto">
       <div className="mb-10 text-center">
         <h2 className="text-3xl font-extrabold text-gray-800 tracking-tight">Bulk Pipeline</h2>
-        <p className="text-gray-500 font-medium mt-2">Generate, package, and dispatch 1,000+ certificates seamlessly with zero lag.</p>
+        <p className="text-gray-500 font-medium mt-2">Generate, package, and dispatch up to 10,000+ certificates daily with zero lag.</p>
+        {mailCapacity && (
+          <div className="mt-3 inline-flex items-center gap-2 px-4 py-1.5 rounded-full text-xs font-bold bg-gray-100 text-gray-700 border border-gray-200">
+            <span className={mailCapacity.supports_10k_daily ? 'text-emerald-600' : 'text-amber-600'}>●</span>
+            <span>
+              Daily Mail Capacity: {mailCapacity.estimated_daily_capacity.toLocaleString()}/day
+              ({mailCapacity.providers.length} provider{mailCapacity.providers.length === 1 ? '' : 's'} active, {mailCapacity.max_concurrent_mailers}x workers)
+            </span>
+          </div>
+        )}
       </div>
 
       {status.message && (
@@ -473,8 +490,7 @@ export default function BulkGeneration() {
                         </button>
                         <button
                           onClick={() => {
-                            const API_BASE = getApiBaseUrl();
-                            window.open(`${API_BASE}/api/jobs/${batchId}/failed/csv`, '_blank');
+                            window.open(getAdminDownloadUrl(`/api/jobs/${batchId}/failed/csv`), '_blank');
                           }}
                           className="clay-btn bg-white text-gray-700 border border-gray-300 px-3 py-1.5 text-xs font-bold uppercase tracking-wider hover:bg-gray-50"
                           title="Export list of failed students to CSV"
@@ -570,8 +586,7 @@ export default function BulkGeneration() {
                   <div className="mt-6 flex flex-col sm:flex-row justify-center gap-3 animate-fadeIn">
                     <button 
                       onClick={() => {
-                        const API_BASE = getApiBaseUrl();
-                        window.open(`${API_BASE}/api/jobs/${batchId}/download`, '_blank');
+                        window.open(getAdminDownloadUrl(`/api/jobs/${batchId}/download`), '_blank');
                       }}
                       className="clay-btn bg-green-500 text-white font-bold py-3.5 px-8 text-sm uppercase tracking-wider shadow-md hover:bg-green-600"
                     >

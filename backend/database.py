@@ -42,6 +42,7 @@ def get_db():
         db.close()
 
 def init_db():
+    import models  # noqa: F401 - ensure CertificateLog is registered on Base.metadata
     Base.metadata.create_all(bind=engine)
     from sqlalchemy import text
     with engine.begin() as conn:

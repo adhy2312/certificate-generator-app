@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { safeFetchJson, getApiBaseUrl } from '../api';
+import { safeFetchJson, getApiBaseUrl, getAdminToken } from '../api';
 
 export default function SingleGeneration() {
   const [formData, setFormData] = useState({ name: '', email: '', event: '', tier: 'Participant', date: '', cert_type: 'Certificate of Participation', prize: '1st Prize', send_email: true });
@@ -35,9 +35,13 @@ export default function SingleGeneration() {
       } else {
         let response;
         try {
+          const token = getAdminToken();
           response = await fetch(`${API_BASE}/api/jobs/single`, {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: {
+              'Content-Type': 'application/json',
+              ...(token ? { 'Authorization': `Bearer ${token}` } : {}),
+            },
             body: JSON.stringify(payload),
           });
         } catch (netErr) {

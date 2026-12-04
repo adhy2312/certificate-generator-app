@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
+import { getApiBaseUrl } from '../api';
 
-const API_BASE = import.meta.env.VITE_API_BASE_URL || '';
+const API_BASE = getApiBaseUrl();
 
 function StudentPortal() {
   const [query, setQuery] = useState('');

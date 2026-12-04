@@ -32,7 +32,7 @@ export default function Login({ onLogin }) {
       });
 
       if (data && data.success) {
-        onLogin();
+        onLogin(data.token);
       } else {
         setError('Access Denied: Incorrect gatekeeper token.');
       }
