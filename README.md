@@ -105,10 +105,14 @@ npm run dev
 
 <br />
 
-## 🌐 Production Deployment Flow
+## 🌐 Production Deployment & 10,000/Day Architecture
 
-- **Frontend (Vercel):** The frontend relies on Vercel's Edge Network. Environment variables (`VITE_API_URL`) must be set in the Vercel dashboard prior to deployment to ensure proper routing to the backend.
-- **Backend (Render):** The backend runs on a Render Web Service using `gunicorn` with `uvicorn` workers. It is bound to a managed PostgreSQL database. Background tasks (`BackgroundTasks`) are strictly utilized for non-blocking email dispatch and PDF rendering.
+- **Frontend (Vercel):** Set `VITE_API_URL` in Vercel Environment Variables to your backend URL.
+- **Database (PostgreSQL):** Production requires PostgreSQL (e.g. Supabase or Render Postgres) for `FOR UPDATE SKIP LOCKED` atomic job claiming, persistent quota tracking (`email_quota_usage`), idempotency keys, and delivery attempt logs.
+- **Backend API & Durable Worker (Render):**
+  - **Single-service dev/low-volume:** `uvicorn main:app` runs with `ENABLE_EMBEDDED_WORKER=true`. Note that Render **Free** instances sleep and do not guarantee durable execution for multi-hour 10k batches.
+  - **10,000/day production:** Run the web service with `ENABLE_EMBEDDED_WORKER=false` and deploy a dedicated Render Background Worker (`cd backend && python worker_runner.py`).
+- **Email Deliverability:** Verify your sending domain (SPF, DKIM, DMARC) with your transactional provider (Resend, Brevo, or Mailgun), set `RESEND_APPROVED_DAILY_LIMIT` (or provider equivalent) to your actual approved limit, and configure provider webhooks (`/api/webhooks/resend`, `/api/webhooks/brevo`, `/api/webhooks/mailgun`) for real delivery/bounce/complaint tracking.
 
 <br />
 

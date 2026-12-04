@@ -9,28 +9,47 @@ services:
         value: 3.11.0
       - key: DATABASE_URL
         sync: false
-      - key: SENDER_EMAIL
-        sync: false
-      - key: SENDER_PASS
-        sync: false
       - key: GATEKEEPER_PASSWORD
         sync: false
-      - key: GAS_MAILER_URL
+      - key: PRIMARY_MAIL_PROVIDER
+        value: resend
+      - key: RESEND_API_KEY
         sync: false
+      - key: RESEND_FROM_EMAIL
+        sync: false
+      - key: RESEND_WEBHOOK_SECRET
+        sync: false
+      - key: RESEND_DAILY_LIMIT
+        value: "100"
+      - key: RESEND_APPROVED_DAILY_LIMIT
+        value: "0"
+      - key: VERIFIED_SENDING_DOMAIN
+        sync: false
+      - key: ENABLE_EMBEDDED_WORKER
+        value: "true"
 
   # ---------------------------------------------------------------------------
-  # NOTE: Keepalive cron is intentionally NOT defined here.
-  # GitHub Actions (.github/workflows/keepalive.yml) handles keep-alive pings
-  # every 10 minutes with retry logic and failure reporting — far more reliable
-  # than a Render cron service which itself sleeps and causes a cold-start loop.
+  # Optional Dedicated Background Worker (Recommended for 10,000/day production)
+  # When enabled as a paid Render Background Worker, set ENABLE_EMBEDDED_WORKER=false
+  # on the web service above so HTTP traffic and batch dispatch are fully decoupled.
   # ---------------------------------------------------------------------------
+  # - type: worker
+  #   name: iste-cert-hub-worker
+  #   env: python
+  #   buildCommand: "cd backend && pip install -r requirements.txt"
+  #   startCommand: "cd backend && python worker_runner.py"
+  #   envVars:
+  #     - key: PYTHON_VERSION
+  #       value: 3.11.0
+  #     - key: DATABASE_URL
+  #       sync: false
+  #     - key: RESEND_API_KEY
+  #       sync: false
+  #     - key: RESEND_FROM_EMAIL
+  #       sync: false
 
   # ---------------------------------------------------------------------------
   # Daily DB Cleanup Cron Job
-  # Calls the /api/admin/cleanup endpoint every day at 2 AM UTC to prune old
-  # certificate logs when Supabase storage approaches the 500 MB free limit.
-  # NOTE: GATEKEEPER_PASSWORD must be explicitly set here — Render cron jobs
-  # do NOT inherit env vars from the web service automatically.
   # ---------------------------------------------------------------------------
   - type: cron
     name: iste-cert-hub-db-cleanup
@@ -43,7 +62,7 @@ services:
       url = os.getenv('BACKEND_URL', 'https://certificate-generator-app-v2.onrender.com') + '/api/admin/cleanup?force=false';
       password = os.getenv('GATEKEEPER_PASSWORD');
       if not password:
-          print('ERROR: GATEKEEPER_PASSWORD env var is not set on this cron job. Set it in Render dashboard.');
+          print('ERROR: GATEKEEPER_PASSWORD env var is not set on this cron job.');
           sys.exit(1);
       r = requests.post(url, json={'password': password}, timeout=60);
       print(json.dumps(r.json(), indent=2));

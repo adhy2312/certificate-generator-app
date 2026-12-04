@@ -22,11 +22,26 @@ from typing import List, Optional
 import config
 from engines.parser import process_source
 from engines.certificate import generate_pdf_from_svg, generate_pdf_bytes
-from engines.mailer import send_certificate_email, get_mail_capacity_status
-from engines.worker import process_batch
+from engines.mailer import (
+    dispatch_certificate_delivery,
+    get_mail_capacity_status,
+    verify_resend_webhook,
+    verify_brevo_webhook,
+    verify_mailgun_webhook,
+    get_window_key,
+    utcnow,
+)
+from engines.worker import process_batch, recover_stale_jobs, DurableWorkerLoop, refresh_batch_job_status
 from engines.cleanup import run_cleanup
-from database import engine, Base, get_db
-from models import CertificateLog
+from database import engine, Base, get_db, init_db, SessionLocal
+from models import (
+    CertificateLog,
+    BatchJob,
+    EmailProviderConfig,
+    EmailQuotaUsage,
+    RecipientSuppression,
+    ProviderWebhookEvent,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -184,50 +199,31 @@ async def scheduled_db_cleanup_loop():
         await asyncio.sleep(6 * 3600)
 
 
+_embedded_worker: DurableWorkerLoop | None = None
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # Initialize Database tables
-    Base.metadata.create_all(bind=engine)
+    global _embedded_worker
+    init_db()
 
-    # Safely migrate existing databases to include cert_type, error_message, updated_at
+    # Safely recover any stale PROCESSING records from abrupt restarts (never marks PENDING as FAILED)
     try:
-        from sqlalchemy import text
-        with engine.begin() as conn:
-            try:
-                conn.execute(text("ALTER TABLE certificate_logs ADD COLUMN cert_type VARCHAR DEFAULT 'Certificate of Participation'"))
-            except Exception:
-                pass
-            try:
-                conn.execute(text("ALTER TABLE certificate_logs ADD COLUMN error_message VARCHAR"))
-            except Exception:
-                pass
-            try:
-                conn.execute(text("ALTER TABLE certificate_logs ADD COLUMN updated_at TIMESTAMP"))
-            except Exception:
-                pass
-    except Exception:
-        pass
-
-    # Recover orphaned PENDING records from abrupt server restarts or redeployments
-    try:
-        from database import SessionLocal
         with SessionLocal() as db_session:
-            orphaned_count = db_session.query(CertificateLog).filter(
-                CertificateLog.status == "PENDING"
-            ).update({
-                CertificateLog.status: "FAILED",
-                CertificateLog.error_message: "Server restarted while batch was processing. Click 'Retry Failed' to resume.",
-            }, synchronize_session=False)
-            if orphaned_count:
-                logger.warning(f"Found {orphaned_count} orphaned PENDING certificates from server restart. Marked as FAILED.")
-                db_session.commit()
+            recover_stale_jobs(db_session)
     except Exception as recovery_err:
-        logger.error(f"Error recovering orphaned records on startup: {recovery_err}")
+        logger.error(f"Error recovering stale jobs on startup: {recovery_err}")
+
+    if config.ENABLE_EMBEDDED_WORKER:
+        _embedded_worker = DurableWorkerLoop()
+        _embedded_worker.start_background()
 
     # Start auto-cleanup background tasks
     pdf_task = asyncio.create_task(cleanup_pdfs_loop())
     db_cleanup_task = asyncio.create_task(scheduled_db_cleanup_loop())
     yield
+    if _embedded_worker:
+        _embedded_worker.stop()
     pdf_task.cancel()
     db_cleanup_task.cancel()
 
@@ -358,6 +354,7 @@ class BulkProcessRequest(BaseModel):
     date: Optional[str] = None
     cert_type: str = "Certificate of Participation"
     send_email: bool = True
+    request_idempotency_key: Optional[str] = None
 
     @validator("records")
     def limit_records(cls, v):
@@ -377,10 +374,19 @@ class BulkProcessRequest(BaseModel):
 # ---------------------------------------------------------------------------
 
 @app.get("/health")
-async def health_check():
-    """Keep-alive ping endpoint. Called by Render cron job every 14 minutes
-    to prevent the free-tier web service from spinning down."""
-    return {"status": "ok", "service": "ISTE CertHub API"}
+async def health_check(db: Session = Depends(get_db)):
+    """Health check verifying database connectivity."""
+    from sqlalchemy import text
+    try:
+        db.execute(text("SELECT 1"))
+    except Exception as e:
+        raise HTTPException(status_code=503, detail=f"Database unavailable: {e}")
+    return {
+        "status": "ok",
+        "service": "ISTE CertHub API",
+        "database": "connected",
+        "embedded_worker": config.ENABLE_EMBEDDED_WORKER,
+    }
 
 
 @app.post("/api/admin/cleanup")
@@ -408,9 +414,48 @@ async def trigger_cleanup(
 
 
 @app.get("/api/admin/mail-status", dependencies=[Depends(require_admin)])
-async def mail_status():
-    """Returns configured mail providers, today's sent counts, and 10k/day capacity status."""
-    return get_mail_capacity_status()
+async def mail_status(db: Session = Depends(get_db)):
+    """Returns configured/approved provider quotas, real usage counters, queue size, and active jobs."""
+    status = get_mail_capacity_status(db)
+    queue_size = db.query(CertificateLog).filter(
+        CertificateLog.status.in_(["QUEUED", "PENDING", "RETRYING", "PROCESSING"])
+    ).count()
+    active_jobs = db.query(BatchJob).filter(
+        BatchJob.status.in_(["QUEUED", "PROCESSING"])
+    ).count()
+    status["queue_size"] = queue_size
+    status["active_jobs"] = active_jobs
+    return status
+
+
+@app.get("/api/admin/deliverability-guidance", dependencies=[Depends(require_admin)])
+async def deliverability_guidance():
+    """Returns verified domain configuration and SPF/DKIM/DMARC guidance."""
+    domain = config.VERIFIED_SENDING_DOMAIN or (
+        config.RESEND_FROM_EMAIL.split("@")[-1]
+        if "@" in (config.RESEND_FROM_EMAIL or "")
+        else (config.SENDER_EMAIL.split("@")[-1] if "@" in (config.SENDER_EMAIL or "") else "")
+    )
+    return {
+        "verified_sending_domain": domain or None,
+        "spf": {
+            "required": True,
+            "guidance": "Publish a single SPF TXT record at your domain root authorizing your transactional provider (e.g. include:amazonses.com or provider-specified SPF).",
+        },
+        "dkim": {
+            "required": True,
+            "guidance": "Add the 2–3 CNAME/TXT DKIM records generated by Resend/Brevo/Mailgun and confirm 'Verified' status before dispatching batches.",
+        },
+        "dmarc": {
+            "required": True,
+            "guidance": f"Publish `_dmarc.{domain or 'yourdomain.com'}` TXT record: `v=DMARC1; p=quarantine; rua=mailto:postmaster@{domain or 'yourdomain.com'}`.",
+        },
+        "webhooks": {
+            "resend": "/api/webhooks/resend",
+            "brevo": "/api/webhooks/brevo",
+            "mailgun": "/api/webhooks/mailgun",
+        },
+    }
 
 
 @app.post("/api/verify-password")
@@ -514,40 +559,60 @@ async def process_single(req: SingleProcessRequest, db: Session = Depends(get_db
         db.commit()
         raise HTTPException(status_code=500, detail=f"PDF generation failed: {gen_err}")
 
-    success, error_msg = send_certificate_email(
-        to_email=clean_email,
-        name=clean_name,
-        event=req.event,
-        tier=req.tier,
-        cert_id=cert_log.cert_id,
-        cert_type=clean_cert_type,
-        pdf_bytes=pdf_bytes
-    )
-    if not success:
-        cert_log.status = "FAILED"
-        cert_log.error_message = str(error_msg)[:250]
+    res = dispatch_certificate_delivery(db, cert_log, pdf_bytes)
+    cert_log.attempt_count = (cert_log.attempt_count or 0) + 1
+    cert_log.provider_name = res.provider_name
+    if res.outcome == "ACCEPTED":
+        cert_log.status = "SENT"
+        cert_log.provider_message_id = res.provider_message_id
+        cert_log.error_message = None
+        cert_log.last_error_code = None
+        db.commit()
+        return {"success": True, "message": "Certificate generated and sent", "cert_id": cert_log.cert_id, "provider": res.provider_name}
+
+    if res.outcome == "UNKNOWN":
+        cert_log.status = "UNKNOWN"
+        cert_log.last_error_code = res.error_class.value if res.error_class else "AMBIGUOUS_OUTCOME"
+        cert_log.error_message = str(res.error_message)[:250]
         db.commit()
         raise HTTPException(
-            status_code=500,
-            detail=f"Certificate generated, but email dispatch failed: {error_msg}"
+            status_code=502,
+            detail="Submission outcome ambiguous (UNKNOWN). Check provider dashboard before retrying to avoid duplicate email."
         )
 
-    cert_log.status = "SENT"
-    cert_log.error_message = None
+    cert_log.status = "DEFERRED" if res.outcome == "DEFERRED" else "FAILED"
+    cert_log.last_error_code = res.error_class.value if res.error_class else "DISPATCH_FAILED"
+    cert_log.error_message = str(res.error_message)[:250]
     db.commit()
-    return {"success": True, "message": "Certificate generated and sent", "cert_id": cert_log.cert_id}
+    raise HTTPException(
+        status_code=500,
+        detail=f"Certificate generated, but email dispatch failed: {res.error_message}"
+    )
 
 
 @app.post("/api/jobs/bulk", dependencies=[Depends(require_admin)])
 async def process_bulk(
     req: BulkProcessRequest,
-    background_tasks: BackgroundTasks,
+    request: Request,
     db: Session = Depends(get_db)
 ):
-    batch_id = str(uuid.uuid4())
+    req_idem_key = (req.request_idempotency_key or request.headers.get("x-idempotency-key") or "").strip() or None
+    if req_idem_key:
+        existing_batch = db.query(BatchJob).filter(BatchJob.request_idempotency_key == req_idem_key).first()
+        if existing_batch:
+            return {
+                "success": True,
+                "batch_id": existing_batch.batch_id,
+                "total": existing_batch.total_records,
+                "skipped": existing_batch.skipped_records,
+                "duplicate_prevented": True,
+            }
 
+    batch_id = str(uuid.uuid4())
     logs = []
+    seen_idem_keys = set()
     skipped = 0
+
     for record in req.records:
         name = str(record.get("Name", ""))[:MAX_STR].strip().title()
         email = str(record.get("Email", ""))[:254].strip().lower()
@@ -559,6 +624,12 @@ async def process_bulk(
             skipped += 1
             continue
 
+        item_idem = hashlib.sha256(f"{batch_id}:{email}:{rec_type}".encode("utf-8")).hexdigest()
+        if item_idem in seen_idem_keys:
+            skipped += 1
+            continue
+        seen_idem_keys.add(item_idem)
+
         cert_log = CertificateLog(
             batch_id=batch_id,
             name=name,
@@ -567,23 +638,52 @@ async def process_bulk(
             tier=tier,
             date=req.date,
             cert_type=rec_type,
-            status="PENDING"
+            status="QUEUED",
+            idempotency_key=item_idem,
         )
         logs.append(cert_log)
 
     if not logs:
         raise HTTPException(status_code=400, detail="No valid records provided for processing.")
 
+    batch_job = BatchJob(
+        batch_id=batch_id,
+        event=req.event,
+        date=req.date,
+        cert_type=req.cert_type,
+        send_email=req.send_email,
+        status="QUEUED",
+        total_records=len(logs),
+        skipped_records=skipped,
+        request_idempotency_key=req_idem_key,
+    )
+    db.add(batch_job)
     db.add_all(logs)
     db.commit()
-    background_tasks.add_task(process_batch, batch_id, req.send_email)
 
-    return {"success": True, "batch_id": batch_id, "total": len(logs), "skipped": skipped}
+    return {"success": True, "batch_id": batch_id, "total": len(logs), "skipped": skipped, "duplicate_prevented": False}
+
+
+@app.get("/api/jobs", dependencies=[Depends(require_admin)])
+async def list_recent_jobs(db: Session = Depends(get_db)):
+    """Lists recent batch jobs for dashboard persistence across page refreshes."""
+    jobs = db.query(BatchJob).order_by(BatchJob.id.desc()).limit(15).all()
+    return [
+        {
+            "batch_id": j.batch_id,
+            "event": j.event,
+            "cert_type": j.cert_type,
+            "send_email": j.send_email,
+            "status": j.status,
+            "total_records": j.total_records,
+            "created_at": j.created_at.isoformat() + "Z" if j.created_at else None,
+        }
+        for j in jobs
+    ]
 
 
 @app.get("/api/jobs/{batch_id}", dependencies=[Depends(require_admin)])
 async def get_job_status(batch_id: str, db: Session = Depends(get_db)):
-    # Validate batch_id is a valid UUID format to prevent arbitrary DB probing
     try:
         uuid.UUID(batch_id)
     except ValueError:
@@ -603,27 +703,50 @@ async def get_job_status(batch_id: str, db: Session = Depends(get_db)):
             raise HTTPException(status_code=404, detail="Batch not found")
 
     status_map = {status: count for status, count in counts_raw}
+    queued = status_map.get("QUEUED", 0)
+    pending = status_map.get("PENDING", 0)
+    processing = status_map.get("PROCESSING", 0)
+    retrying = status_map.get("RETRYING", 0)
     sent = status_map.get("SENT", 0)
+    delivered = status_map.get("DELIVERED", 0)
     generated = status_map.get("GENERATED", 0)
     failed = status_map.get("FAILED", 0)
+    bounced = status_map.get("BOUNCED", 0)
+    deferred = status_map.get("DEFERRED", 0)
+    unknown = status_map.get("UNKNOWN", 0)
     cancelled = status_map.get("CANCELLED", 0)
-    pending = status_map.get("PENDING", 0)
-    total = sum(status_map.values())
-    completed = (pending == 0) and (total > 0)
 
-    # Fetch failed student details (capped at 100 for responsive polling; full list via /failed/csv)
+    active_pending = queued + pending + processing + retrying
+    total = sum(status_map.values())
+    completed = (active_pending == 0) and (total > 0)
+
+    bj = db.query(BatchJob).filter(BatchJob.batch_id == batch_id).first()
+    speed_per_min = None
+    est_seconds_remaining = None
+    if bj and bj.started_at:
+        elapsed = max(1.0, ((bj.completed_at or utcnow()) - bj.started_at).total_seconds())
+        done_count = sent + delivered + generated + failed + bounced + deferred + unknown + cancelled
+        if done_count > 0:
+            rate_per_sec = done_count / elapsed
+            speed_per_min = round(rate_per_sec * 60.0, 1)
+            if active_pending > 0 and rate_per_sec > 0:
+                est_seconds_remaining = int(round(active_pending / rate_per_sec))
+
     failed_students = []
     recent_errors = []
-    if failed > 0:
+    problem_count = failed + bounced + deferred + unknown
+    if problem_count > 0:
         failed_rows = db.query(
             CertificateLog.cert_id,
             CertificateLog.name,
             CertificateLog.email,
             CertificateLog.tier,
-            CertificateLog.error_message
+            CertificateLog.error_message,
+            CertificateLog.status,
+            CertificateLog.last_error_code,
         ).filter(
             CertificateLog.batch_id == batch_id,
-            CertificateLog.status == "FAILED"
+            CertificateLog.status.in_(["FAILED", "BOUNCED", "DEFERRED", "UNKNOWN"]),
         ).limit(100).all()
 
         failed_students = [
@@ -633,26 +756,37 @@ async def get_job_status(batch_id: str, db: Session = Depends(get_db)):
                 "email": r[2],
                 "tier": r[3],
                 "reason": r[4] or "Dispatch failed (unspecified error)",
-                "download_url": f"/api/certificates/{r[0]}/download"
+                "status": r[5],
+                "error_code": r[6],
+                "download_url": f"/api/certificates/{r[0]}/download",
             }
             for r in failed_rows
         ]
-
-        # Unique list of error messages for quick summary (r[4] is error_message)
         recent_errors = list({r[4] for r in failed_rows if r[4]})[:5]
 
     return {
         "batch_id": batch_id,
+        "batch_status": bj.status if bj else ("COMPLETED" if completed else "PROCESSING"),
+        "event": bj.event if bj else None,
         "total": total,
+        "queued": queued,
+        "pending": active_pending,
+        "processing": processing,
+        "retrying": retrying,
         "sent": sent,
+        "delivered": delivered,
         "generated": generated,
         "failed": failed,
+        "bounced": bounced,
+        "deferred": deferred,
+        "unknown": unknown,
         "cancelled": cancelled,
-        "pending": pending,
         "completed": completed,
+        "processing_speed_per_min": speed_per_min,
+        "estimated_seconds_remaining": est_seconds_remaining,
         "recent_errors": recent_errors,
         "failed_students": failed_students,
-        "failed_students_truncated": failed > 100,
+        "failed_students_truncated": problem_count > 100,
     }
 
 
@@ -666,7 +800,7 @@ async def export_failed_students_csv(batch_id: str, db: Session = Depends(get_db
 
     records = db.query(CertificateLog).filter(
         CertificateLog.batch_id == batch_id,
-        CertificateLog.status == "FAILED"
+        CertificateLog.status.in_(["FAILED", "BOUNCED", "DEFERRED", "UNKNOWN"]),
     ).all()
 
     import io, csv
@@ -680,12 +814,14 @@ async def export_failed_students_csv(batch_id: str, db: Session = Depends(get_db
 
     output = io.StringIO()
     writer = csv.writer(output)
-    writer.writerow(["Name", "Email", "Tier", "Failure Reason"])
+    writer.writerow(["Name", "Email", "Tier", "Status", "Error Code", "Failure Reason"])
     for r in records:
         writer.writerow([
             _sanitize_csv_cell(r.name),
             _sanitize_csv_cell(r.email),
             _sanitize_csv_cell(r.tier),
+            _sanitize_csv_cell(r.status),
+            _sanitize_csv_cell(r.last_error_code or ""),
             _sanitize_csv_cell(r.error_message or "Dispatch failed")
         ])
 
@@ -712,19 +848,24 @@ async def cancel_job(batch_id: str, req: PasswordRequest, request: Request, db: 
     except ValueError:
         raise HTTPException(status_code=400, detail="Invalid batch ID format")
         
-    # Update all PENDING records to CANCELLED
+    # Update all uncompleted queued/pending/retrying records to CANCELLED
     db.query(CertificateLog).filter(
-        CertificateLog.batch_id == batch_id, 
-        CertificateLog.status == "PENDING"
+        CertificateLog.batch_id == batch_id,
+        CertificateLog.status.in_(["QUEUED", "PENDING", "RETRYING"]),
     ).update({"status": "CANCELLED"}, synchronize_session=False)
-    
+
+    bj = db.query(BatchJob).filter(BatchJob.batch_id == batch_id).first()
+    if bj:
+        bj.status = "CANCELLED"
+        bj.completed_at = utcnow()
+
     db.commit()
     return {"success": True, "message": "Batch processing cancelled."}
 
 
 @app.post("/api/jobs/{batch_id}/retry", dependencies=[Depends(require_admin)])
-async def retry_failed_certificates(batch_id: str, background_tasks: BackgroundTasks, db: Session = Depends(get_db)):
-    """Retries all FAILED certificates in a batch without re-emailing successful ones."""
+async def retry_failed_certificates(batch_id: str, db: Session = Depends(get_db)):
+    """Retries only FAILED/DEFERRED certificates; never resends SENT, DELIVERED, or UNKNOWN."""
     try:
         uuid.UUID(batch_id)
     except ValueError:
@@ -732,16 +873,172 @@ async def retry_failed_certificates(batch_id: str, background_tasks: BackgroundT
 
     failed_count = db.query(CertificateLog).filter(
         CertificateLog.batch_id == batch_id,
-        CertificateLog.status == "FAILED"
-    ).update({"status": "PENDING", "error_message": None}, synchronize_session=False)
-
-    db.commit()
+        CertificateLog.status.in_(["FAILED", "DEFERRED"]),
+    ).update(
+        {
+            CertificateLog.status: "RETRYING",
+            CertificateLog.next_retry_at: None,
+            CertificateLog.error_message: None,
+        },
+        synchronize_session=False,
+    )
 
     if failed_count == 0:
-        return {"success": False, "message": "No failed certificates to retry."}
+        db.commit()
+        return {"success": False, "message": "No retryable failed/deferred certificates found."}
 
-    background_tasks.add_task(process_batch, batch_id, True)
-    return {"success": True, "message": f"Retrying {failed_count} failed certificates.", "retrying": failed_count}
+    bj = db.query(BatchJob).filter(BatchJob.batch_id == batch_id).first()
+    if bj:
+        bj.status = "QUEUED"
+        bj.completed_at = None
+
+    db.commit()
+    return {"success": True, "message": f"Queued {failed_count} failed/deferred certificates for retry.", "retrying": failed_count}
+
+
+# ---------------------------------------------------------------------------
+# Provider Webhook Endpoints (Delivery, Bounce & Complaint Tracking)
+# ---------------------------------------------------------------------------
+def _apply_webhook_outcome(
+    db: Session,
+    provider_name: str,
+    event_id: str | None,
+    event_type: str,
+    provider_message_id: str | None,
+    recipient_email: str | None,
+    raw_body: str,
+    signature_valid: bool,
+):
+    if event_id and db.query(ProviderWebhookEvent).filter(ProviderWebhookEvent.event_id == event_id).first():
+        return {"duplicate": True}
+
+    evt = ProviderWebhookEvent(
+        provider_name=provider_name,
+        event_id=event_id,
+        event_type=event_type,
+        provider_message_id=provider_message_id,
+        recipient_email=(recipient_email or "").strip().lower() or None,
+        raw_payload=raw_body[:4000],
+        signature_valid=signature_valid,
+        processed=False,
+    )
+    db.add(evt)
+
+    if not signature_valid:
+        db.commit()
+        return {"accepted": False, "reason": "invalid_signature"}
+
+    cert = None
+    if provider_message_id:
+        cert = db.query(CertificateLog).filter(CertificateLog.provider_message_id == provider_message_id).first()
+
+    lower_type = event_type.lower()
+    wkey = get_window_key("utc_midnight")
+    usage = db.query(EmailQuotaUsage).filter(
+        EmailQuotaUsage.provider_name == provider_name,
+        EmailQuotaUsage.window_key == wkey,
+    ).first()
+
+    if "delivered" in lower_type:
+        if cert:
+            cert.status = "DELIVERED"
+        if usage:
+            usage.delivered_count = (usage.delivered_count or 0) + 1
+    elif "bounce" in lower_type or "complained" in lower_type or "spam" in lower_type:
+        if cert:
+            cert.status = "BOUNCED"
+            cert.error_message = f"Provider webhook: {event_type}"
+        if usage:
+            usage.bounced_count = (usage.bounced_count or 0) + 1
+        clean_email = (recipient_email or (cert.email if cert else "") or "").strip().lower()
+        if clean_email and not db.query(RecipientSuppression).filter(RecipientSuppression.email == clean_email).first():
+            reason = "complaint" if ("complained" in lower_type or "spam" in lower_type) else "hard_bounce"
+            db.add(RecipientSuppression(email=clean_email, reason=reason, source_provider=provider_name))
+    elif "delayed" in lower_type or "deferred" in lower_type:
+        if cert and cert.status not in ("DELIVERED", "BOUNCED"):
+            cert.status = "DEFERRED"
+        if usage:
+            usage.deferred_count = (usage.deferred_count or 0) + 1
+
+    evt.processed = True
+    db.commit()
+    return {"accepted": True}
+
+
+@app.post("/api/webhooks/resend")
+async def resend_webhook(request: Request, db: Session = Depends(get_db)):
+    raw_body = await request.body()
+    headers = {k.lower(): v for k, v in request.headers.items()}
+    sig_valid = verify_resend_webhook(raw_body, headers, config.RESEND_WEBHOOK_SECRET)
+    if config.RESEND_WEBHOOK_SECRET and not sig_valid:
+        raise HTTPException(status_code=401, detail="Invalid Resend webhook signature")
+    import json
+    payload = json.loads(raw_body.decode("utf-8") or "{}")
+    data = payload.get("data", {})
+    to_list = data.get("to") or []
+    rec_email = to_list[0] if isinstance(to_list, list) and to_list else None
+    result = _apply_webhook_outcome(
+        db=db,
+        provider_name="resend",
+        event_id=headers.get("svix-id"),
+        event_type=payload.get("type", "unknown"),
+        provider_message_id=data.get("email_id"),
+        recipient_email=rec_email,
+        raw_body=raw_body.decode("utf-8", errors="ignore"),
+        signature_valid=sig_valid or not config.RESEND_WEBHOOK_SECRET,
+    )
+    return {"status": "ok", **result}
+
+
+@app.post("/api/webhooks/brevo")
+async def brevo_webhook(request: Request, db: Session = Depends(get_db)):
+    raw_body = await request.body()
+    headers = {k.lower(): v for k, v in request.headers.items()}
+    sig_valid = verify_brevo_webhook(headers, config.BREVO_WEBHOOK_SECRET)
+    if config.BREVO_WEBHOOK_SECRET and not sig_valid:
+        raise HTTPException(status_code=401, detail="Invalid Brevo webhook signature")
+    import json
+    payload = json.loads(raw_body.decode("utf-8") or "{}")
+    result = _apply_webhook_outcome(
+        db=db,
+        provider_name="brevo",
+        event_id=str(payload.get("id") or payload.get("ts_event") or "") or None,
+        event_type=payload.get("event", "unknown"),
+        provider_message_id=payload.get("message-id"),
+        recipient_email=payload.get("email"),
+        raw_body=raw_body.decode("utf-8", errors="ignore"),
+        signature_valid=sig_valid or not config.BREVO_WEBHOOK_SECRET,
+    )
+    return {"status": "ok", **result}
+
+
+@app.post("/api/webhooks/mailgun")
+async def mailgun_webhook(request: Request, db: Session = Depends(get_db)):
+    raw_body = await request.body()
+    import json
+    payload = json.loads(raw_body.decode("utf-8") or "{}")
+    sig_obj = payload.get("signature", {})
+    sig_valid = verify_mailgun_webhook(
+        str(sig_obj.get("timestamp", "")),
+        str(sig_obj.get("token", "")),
+        str(sig_obj.get("signature", "")),
+        config.MAILGUN_WEBHOOK_SIGNING_KEY,
+    )
+    if config.MAILGUN_WEBHOOK_SIGNING_KEY and not sig_valid:
+        raise HTTPException(status_code=401, detail="Invalid Mailgun webhook signature")
+    evt_data = payload.get("event-data", {})
+    msg_headers = (evt_data.get("message") or {}).get("headers") or {}
+    result = _apply_webhook_outcome(
+        db=db,
+        provider_name="mailgun",
+        event_id=evt_data.get("id"),
+        event_type=evt_data.get("event", "unknown"),
+        provider_message_id=msg_headers.get("message-id"),
+        recipient_email=evt_data.get("recipient"),
+        raw_body=raw_body.decode("utf-8", errors="ignore"),
+        signature_valid=sig_valid or not config.MAILGUN_WEBHOOK_SIGNING_KEY,
+    )
+    return {"status": "ok", **result}
 
 
 def get_cert_pdf_filename(name: str, cert_id: str) -> str:

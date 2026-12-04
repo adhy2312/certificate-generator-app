@@ -17,18 +17,31 @@ export default function BulkGeneration() {
   
   const [status, setStatus] = useState({ type: '', message: '' });
   const [isParsing, setIsParsing] = useState(false);
+  const [isDispatching, setIsDispatching] = useState(false);
   const [isRetrying, setIsRetrying] = useState(false);
-  const [batchId, setBatchId] = useState(null);
+  const [batchId, setBatchId] = useState(() => sessionStorage.getItem('iste_active_batch_id') || null);
   const [jobStatus, setJobStatus] = useState(null);
   const [showFailedList, setShowFailedList] = useState(true);
   const [copiedNotice, setCopiedNotice] = useState(false);
   const [mailCapacity, setMailCapacity] = useState(null);
 
-  useEffect(() => {
+  const refreshMailCapacity = () => {
     safeFetchJson('/api/admin/mail-status')
       .then((data) => setMailCapacity(data))
       .catch(() => {});
+  };
+
+  useEffect(() => {
+    refreshMailCapacity();
   }, []);
+
+  useEffect(() => {
+    if (batchId) {
+      sessionStorage.setItem('iste_active_batch_id', batchId);
+    } else {
+      sessionStorage.removeItem('iste_active_batch_id');
+    }
+  }, [batchId]);
 
   const handleCopyFailedEmails = () => {
     if (!jobStatus?.failed_students || jobStatus.failed_students.length === 0) return;
@@ -82,6 +95,7 @@ export default function BulkGeneration() {
   };
 
   const handleDispatch = async (sendEmailOverride) => {
+    if (isDispatching) return;
     if (!globalEvent.trim()) {
       setStatus({ type: 'error', message: 'Please provide a Global Event Name.' });
       return;
@@ -90,10 +104,24 @@ export default function BulkGeneration() {
       setStatus({ type: 'error', message: 'Please load a valid data source first.' });
       return;
     }
-    
+
+    if (sendEmailOverride) {
+      const remaining = mailCapacity?.remaining_daily_quota;
+      const quotaNote = typeof remaining === 'number'
+        ? `\nRemaining configured quota today: ${remaining.toLocaleString()}`
+        : '';
+      const ok = window.confirm(
+        `Confirm batch email dispatch for ${records.length.toLocaleString()} recipient(s) for "${globalEvent.trim()}"?${quotaNote}`
+      );
+      if (!ok) return;
+    }
+
+    setIsDispatching(true);
     setStatus({ type: '', message: '' });
     setSendEmail(sendEmailOverride);
-    
+
+    const idemKey = `batch-${globalEvent.trim()}-${globalType}-${records.length}-${sendEmailOverride}-${records[0]?.Email || ''}`;
+
     try {
       const data = await safeFetchJson('/api/jobs/bulk', {
         method: 'POST',
@@ -103,18 +131,23 @@ export default function BulkGeneration() {
           event: globalEvent.trim(),
           date: globalDate.trim(),
           cert_type: globalType,
-          send_email: sendEmailOverride
+          send_email: sendEmailOverride,
+          request_idempotency_key: idemKey
         }),
       });
       if (data && data.batch_id) {
         setBatchId(data.batch_id);
-        const skippedNote = data.skipped > 0 ? ` (${data.skipped} malformed row(s) skipped)` : '';
-        setStatus({ type: 'success', message: `Batch queued: Processing ${data.total} certificates in background${skippedNote}.` });
+        const skippedNote = data.skipped > 0 ? ` (${data.skipped} malformed/duplicate row(s) skipped)` : '';
+        const dupNote = data.duplicate_prevented ? ' (Resumed existing batch — duplicate prevented)' : '';
+        setStatus({ type: 'success', message: `Batch queued: ${data.total} certificates${skippedNote}${dupNote}.` });
+        refreshMailCapacity();
       } else {
         setStatus({ type: 'error', message: data?.detail || 'Dispatch failed' });
       }
     } catch (err) {
       setStatus({ type: 'error', message: err.message || 'Dispatch request failed.' });
+    } finally {
+      setIsDispatching(false);
     }
   };
 
@@ -162,13 +195,15 @@ export default function BulkGeneration() {
           const data = await safeFetchJson(`/api/jobs/${batchId}`);
           if (data && typeof data === 'object' && 'total' in data) {
             setJobStatus(data);
-            
+            refreshMailCapacity();
             if (data.completed) {
               clearInterval(interval);
-              const summaryMsg = data.failed > 0
-                ? `Pipeline Complete! Successful: ${data.sent + data.generated} / ${data.total}. Failed: ${data.failed}`
+              const okCount = (data.sent || 0) + (data.delivered || 0) + (data.generated || 0);
+              const badCount = (data.failed || 0) + (data.bounced || 0) + (data.deferred || 0) + (data.unknown || 0);
+              const summaryMsg = badCount > 0
+                ? `Pipeline Complete! Submitted/Delivered: ${okCount} / ${data.total}. Attention needed: ${badCount}`
                 : `Pipeline Complete! All ${data.total} certificates processed successfully!`;
-              setStatus({ type: data.failed > 0 ? 'error' : 'success', message: summaryMsg });
+              setStatus({ type: badCount > 0 ? 'error' : 'success', message: summaryMsg });
             }
           }
         } catch (err) {
@@ -209,22 +244,46 @@ export default function BulkGeneration() {
 
   const getProgress = () => {
     if (!jobStatus || !jobStatus.total) return 0;
-    const done = (jobStatus.sent || 0) + (jobStatus.generated || 0) + (jobStatus.failed || 0) + (jobStatus.cancelled || 0);
+    const done = (jobStatus.sent || 0) + (jobStatus.delivered || 0) + (jobStatus.generated || 0) + (jobStatus.failed || 0) + (jobStatus.bounced || 0) + (jobStatus.deferred || 0) + (jobStatus.unknown || 0) + (jobStatus.cancelled || 0);
     return Math.min(100, Math.round((done / jobStatus.total) * 100));
+  };
+
+  const formatEta = (sec) => {
+    if (sec == null || sec <= 0) return null;
+    if (sec < 60) return `~${sec}s`;
+    const mins = Math.ceil(sec / 60);
+    return `~${mins}m`;
   };
 
   return (
     <div className="max-w-4xl mx-auto">
       <div className="mb-10 text-center">
         <h2 className="text-3xl font-extrabold text-gray-800 tracking-tight">Bulk Pipeline</h2>
-        <p className="text-gray-500 font-medium mt-2">Generate, package, and dispatch up to 10,000+ certificates daily with zero lag.</p>
+        <p className="text-gray-500 font-medium mt-2">Generate, package, and dispatch up to 10,000 certificates per batch with durable recovery.</p>
         {mailCapacity && (
-          <div className="mt-3 inline-flex items-center gap-2 px-4 py-1.5 rounded-full text-xs font-bold bg-gray-100 text-gray-700 border border-gray-200">
-            <span className={mailCapacity.supports_10k_daily ? 'text-emerald-600' : 'text-amber-600'}>●</span>
-            <span>
-              Daily Mail Capacity: {mailCapacity.estimated_daily_capacity.toLocaleString()}/day
-              ({mailCapacity.providers.length} provider{mailCapacity.providers.length === 1 ? '' : 's'} active, {mailCapacity.max_concurrent_mailers}x workers)
-            </span>
+          <div className="mt-4 clay-panel p-4 text-left max-w-3xl mx-auto text-xs space-y-2">
+            <div className="flex flex-wrap justify-between items-center gap-2 font-bold text-gray-700">
+              <span>
+                <span className={mailCapacity.supports_10k_daily ? 'text-emerald-600' : 'text-amber-600'}>●</span>{' '}
+                Configured Limit: {(mailCapacity.configured_daily_capacity || 0).toLocaleString()}/day
+                {' • '}
+                Provider-Approved: {mailCapacity.provider_approved_daily_capacity != null ? `${mailCapacity.provider_approved_daily_capacity.toLocaleString()}/day` : 'Unverified (set *_APPROVED_DAILY_LIMIT)'}
+              </span>
+              <span className="text-indigo-600">
+                Remaining: {(mailCapacity.remaining_daily_quota || 0).toLocaleString()} • Queue: {mailCapacity.queue_size || 0} • Active Jobs: {mailCapacity.active_jobs || 0}
+              </span>
+            </div>
+            {mailCapacity.providers && mailCapacity.providers.length > 0 && (
+              <div className="flex flex-wrap gap-2 text-[11px] text-gray-600">
+                {mailCapacity.providers.map((p) => (
+                  <span key={p.provider} className="px-2.5 py-1 rounded-lg bg-white border border-gray-200 font-semibold">
+                    {p.provider.toUpperCase()} ({p.role}): {p.submitted_today} sent / {p.delivered_today} delivered / {p.remaining_quota} left
+                    {p.exhausted ? ' [EXHAUSTED]' : ''}
+                    {p.circuit_open ? ' [CIRCUIT OPEN]' : ''}
+                  </span>
+                ))}
+              </div>
+            )}
           </div>
         )}
       </div>
@@ -290,9 +349,10 @@ export default function BulkGeneration() {
         </div>
       </div>
 
-      {records.length > 0 && (
+      {(records.length > 0 || batchId) && (
         <div className="animate-fadeIn space-y-10">
           {/* Paginated Data Preview Panel */}
+          {records.length > 0 && (
           <div className="clay-panel p-6">
             <div className="flex flex-col sm:flex-row justify-between items-center gap-4 mb-4">
               <div className="flex items-center gap-3 w-full sm:w-auto">
@@ -372,9 +432,12 @@ export default function BulkGeneration() {
               </div>
             )}
           </div>
+          )}
 
           {/* Certificate Parameters & Dispatch Panel */}
           <div className="clay-panel p-8 text-center">
+            {records.length > 0 && (
+              <>
             <div className="grid grid-cols-1 md:grid-cols-2 gap-8 mb-8 max-w-2xl mx-auto">
               <div>
                 <label className="block text-xs font-bold text-gray-500 uppercase tracking-wider mb-3 ml-2 text-left">Global Event Name</label>
@@ -425,18 +488,22 @@ export default function BulkGeneration() {
                 </div>
               </div>
             </div>
+              </>
+            )}
 
             {!batchId ? (
               <div className="flex flex-col sm:flex-row justify-center gap-4">
                 <button
                   onClick={() => handleDispatch(true)}
-                  className="clay-btn-primary px-8 py-4 font-bold text-sm uppercase tracking-widest"
+                  disabled={isDispatching}
+                  className="clay-btn-primary px-8 py-4 font-bold text-sm uppercase tracking-widest disabled:opacity-50"
                 >
-                  Generate & Email All ({records.length})
+                  {isDispatching ? 'Queueing...' : `Generate & Email All (${records.length})`}
                 </button>
                 <button
                   onClick={() => handleDispatch(false)}
-                  className="clay-btn px-8 py-4 font-bold text-sm uppercase tracking-widest"
+                  disabled={isDispatching}
+                  className="clay-btn px-8 py-4 font-bold text-sm uppercase tracking-widest disabled:opacity-50"
                 >
                   Download ZIP Only ({records.length})
                 </button>
@@ -459,15 +526,25 @@ export default function BulkGeneration() {
 
                 {/* Metrics Breakdown */}
                 <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs font-bold uppercase text-gray-500 mt-3 p-3 bg-gray-50/80 rounded-xl">
-                  {jobStatus?.sent > 0 && <div className="text-green-600">Sent: {jobStatus.sent}</div>}
+                  <div className="text-green-600">Submitted: {jobStatus?.sent || 0}</div>
+                  <div className="text-emerald-700">Delivered: {jobStatus?.delivered || 0}</div>
                   {jobStatus?.generated > 0 && <div className="text-indigo-600">Generated: {jobStatus.generated}</div>}
-                  <div className="text-gray-500">Pending: {jobStatus?.pending || 0}</div>
-                  <div className={jobStatus?.failed > 0 ? "text-red-500" : "text-gray-400"}>Failed: {jobStatus?.failed || 0}</div>
-                  {jobStatus?.cancelled > 0 && <div className="text-orange-500">Cancelled: {jobStatus.cancelled}</div>}
+                  <div className="text-gray-600">Queued/Active: {jobStatus?.pending || 0}</div>
+                  <div className={(jobStatus?.failed || 0) > 0 ? "text-red-500" : "text-gray-400"}>Failed: {jobStatus?.failed || 0}</div>
+                  {(jobStatus?.bounced || 0) > 0 && <div className="text-red-600">Bounced: {jobStatus.bounced}</div>}
+                  {(jobStatus?.deferred || 0) > 0 && <div className="text-amber-600">Deferred: {jobStatus.deferred}</div>}
+                  {(jobStatus?.unknown || 0) > 0 && <div className="text-purple-600">Unknown: {jobStatus.unknown}</div>}
+                  {(jobStatus?.cancelled || 0) > 0 && <div className="text-orange-500">Cancelled: {jobStatus.cancelled}</div>}
                 </div>
+                {(jobStatus?.processing_speed_per_min || jobStatus?.estimated_seconds_remaining) && (
+                  <div className="text-[11px] font-semibold text-gray-500">
+                    {jobStatus?.processing_speed_per_min ? `Speed: ${jobStatus.processing_speed_per_min}/min` : ''}
+                    {jobStatus?.estimated_seconds_remaining ? ` • Est. Remaining (estimate): ${formatEta(jobStatus.estimated_seconds_remaining)}` : ''}
+                  </div>
+                )}
 
                 {/* Failed Students Heads-Up & Recovery Hub */}
-                {jobStatus?.failed > 0 && (
+                {((jobStatus?.failed || 0) + (jobStatus?.bounced || 0) + (jobStatus?.deferred || 0) + (jobStatus?.unknown || 0)) > 0 && (
                   <div className="p-5 bg-red-50/90 border-2 border-red-200 rounded-2xl text-left space-y-4 shadow-sm animate-fadeIn">
                     <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-3">
                       <div>

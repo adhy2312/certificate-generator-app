@@ -155,6 +155,17 @@ def _render_certificate_image(name: str, event_name: str, role: str, cert_date: 
     return img, f"{clean_file_prefix}_{short_id}.pdf"
 
 
+def validate_pdf_bytes(pdf_bytes: bytes) -> tuple[bool, str]:
+    """Validates generated PDF attachment header and size bounds."""
+    if not pdf_bytes or len(pdf_bytes) < 100:
+        return False, "Generated PDF is empty or truncated."
+    if not pdf_bytes.startswith(b"%PDF-"):
+        return False, "Invalid PDF header."
+    if len(pdf_bytes) > config.MAX_ATTACHMENT_BYTES:
+        return False, f"PDF size ({len(pdf_bytes)} bytes) exceeds max attachment limit ({config.MAX_ATTACHMENT_BYTES} bytes)."
+    return True, "OK"
+
+
 def generate_pdf_bytes(name: str, event_name: str, role: str, cert_date: str = None, cert_id: str = None, cert_type: str = "Certificate of Participation") -> tuple[bytes, str]:
     """Generates certificate PDF in memory (zero disk I/O for high-throughput 10k/day mailing)."""
     img = None
