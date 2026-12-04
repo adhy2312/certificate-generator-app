@@ -20,6 +20,7 @@ GAS_MAILER_URL = os.getenv("GAS_MAILER_URL", "")
 
 # High-Volume (10k+/day) Transactional Email APIs & Multi-Account Pools
 RESEND_API_KEY = os.getenv("RESEND_API_KEY", "")
+RESEND_FROM_EMAIL = os.getenv("RESEND_FROM_EMAIL", "")
 BREVO_API_KEY = os.getenv("BREVO_API_KEY", "")
 MAILGUN_API_KEY = os.getenv("MAILGUN_API_KEY", "")
 MAILGUN_DOMAIN = os.getenv("MAILGUN_DOMAIN", "")

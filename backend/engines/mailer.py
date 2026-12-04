@@ -330,7 +330,7 @@ class SMTPPoolManager:
 
 
 def _send_via_resend(to_email: str, subject: str, html_body: str, pdf_data: bytes, attachment_filename: str) -> tuple[bool, str]:
-    from_addr = config.SENDER_EMAIL or "onboarding@resend.dev"
+    from_addr = config.RESEND_FROM_EMAIL or config.SENDER_EMAIL or "onboarding@resend.dev"
     payload = {
         "from": f"{config.SENDER_NAME} <{from_addr}>",
         "to": [to_email],
